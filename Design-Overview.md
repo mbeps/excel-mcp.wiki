@@ -4,7 +4,7 @@ The server follows a three-layer architecture that separates protocol concerns f
 
 | Layer      | Responsibility                                                                                                                                              |
 | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Routes** | Thin facades registering tools with FastMCP, validating parameters, and dispatching to the tools layer. Each module exports a `register(mcp)` function.     |
+| **Routes** | Thin facades registering tools with MCPServer, validating parameters, and dispatching to the tools layer. Each module exports a `register(mcp)` function.   |
 | **Tools**  | Core business logic handling all Excel I/O, computation, and data manipulation. Returns structured dicts or Pydantic models. Has no MCP protocol awareness. |
 | **Utils**  | Shared helpers for file path validation, workbook loading/saving, sheet access, range validation, logging, and expression validation.                       |
 
@@ -18,7 +18,7 @@ The design philosophy is stateless, single-responsibility, and composition-first
 
 ```mermaid
 flowchart LR
-    A[MCP Client] -->|JSON-RPC via stdio| B[FastMCP Handler]
+    A[MCP Client] -->|JSON-RPC via stdio or Streamable HTTP| B[MCPServer Handler]
     B --> C[Route Layer]
     C -->|validate + dispatch| D[Tools Layer]
     D -->|load/save/validate| E[Utils Layer]
@@ -28,7 +28,12 @@ flowchart LR
 
 # Transport & Protocol
 
-The server uses JSON-RPC over stdio. The MCP client spawns the server as a subprocess and communicates via pipes — stdin for requests, stdout for responses. No network ports are opened, no HTTP overhead exists, and no authentication surface is exposed. Logging is directed exclusively to stderr, keeping stdout reserved for protocol messages [1][2].
+The server supports dual transport modes under the MCP v2 specification (stateless protocol) [1][2]:
+
+- **stdio (Standard I/O, default)**: The MCP client spawns the server as a subprocess and communicates via standard I/O pipes — stdin for requests, stdout for responses. No network ports are opened, and logging is directed exclusively to stderr, keeping stdout reserved for protocol messages.
+- **Streamable HTTP (Stateless)**: For remote clients, container deployments, or distributed architectures, the server provides a stateless Streamable HTTP transport accessible via `--transport http` or `--transport streamable-http` (defaulting to host `127.0.0.1` and port `8000`). The server exposes a pre-configured Starlette ASGI application via `mcp.streamable_http_app(stateless_http=True)`.
+
+In remote HTTP scenarios where clients cannot access the server's local file system directly, clients utilise the file transfer tools (`upload_file`, `download_file`, `release_file`). Files uploaded as Base64 or fetched from HTTP/HTTPS URLs are securely resolved to local temporary paths by `file_resolver.py` and tracked in `session_store` with a 1-hour time-to-live before automatic cleanup.
 
 # Tool Organisation
 
@@ -36,7 +41,7 @@ The server uses JSON-RPC over stdio. The MCP client spawns the server as a subpr
 
 Rather than exposing dozens of granular tools, related operations are consolidated behind action-discriminated dispatchers. A single tool function accepts an `action` parameter and dispatches internally (e.g., `chart(action="create"|"delete"|"list")`). This reduces tool discovery noise for AI clients whilst maintaining fine-grained functionality [8].
 
-The server registers 66 MCP tools in total: 22 dispatcher tools (listed below) and 44 simple tools. The table below enumerates each dispatcher, the name of its discriminating parameter, and its complete set of valid actions.
+The server registers 69 MCP tools in total: 22 dispatcher tools (listed below) and 47 simple tools (including file transfer tools: `upload_file`, `download_file`, `release_file`). The table below enumerates each dispatcher, the name of its discriminating parameter, and its complete set of valid actions.
 
 | Tool                | Parameter | Actions                                                                                                                               |
 | ------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------- |
@@ -63,7 +68,7 @@ The server registers 66 MCP tools in total: 22 dispatcher tools (listed below) a
 | worksheet_print     | action    | set_print_area, set_page_setup, set_print_titles, add_page_break, remove_page_break                                                   |
 | worksheet_transfer  | action    | copy_range_across, copy_sheet_across, merge_workbooks, stack_sheets                                                                   |
 
-## Fifteen Domains
+## Sixteen Domains
 
 | #   | Domain               | Scope                                                                                |
 | --- | -------------------- | ------------------------------------------------------------------------------------ |
@@ -82,10 +87,14 @@ The server registers 66 MCP tools in total: 22 dispatcher tools (listed below) a
 | 13  | Metadata             | Comments, hyperlinks, scenarios, named ranges, Excel tables                          |
 | 14  | Multi-File           | Cross-workbook aggregation, filtering, validation, structural diff                   |
 | 15  | Custom Code & Images | Sandboxed Python execution for DataFrame transforms, image insertion                 |
+| 16  | File Transfer        | Upload (Base64/URL), download (Base64), and session cleanup for remote HTTP clients  |
 
 ## ToolAnnotations
 
-Read-only tools are annotated with `readOnlyHint=True`, allowing MCP clients to auto-approve them without user confirmation. Mutating tools use default annotations (destructive hint).
+Tools declare capabilities using MCP v2 typed `ToolAnnotations(read_only_hint=..., destructive_hint=...)`:
+- Read-only tools (such as inspection, metadata, and formula audits) specify `read_only_hint=True`, enabling MCP clients to auto-approve them without prompting the user.
+- Mutating and destructive tools specify `read_only_hint=False` and `destructive_hint=True` where appropriate (e.g. `clear_range`, `release_file`).
+- File upload specifies `read_only_hint=False, destructive_hint=False`.
 
 ## Prompt-Driven Workflow Recipes
 
@@ -105,14 +114,14 @@ The approach favours composition over inheritance — no model hierarchies exist
 
 # Response Contract
 
-There is no universal response envelope — tools do not wrap their output in a common status/error structure. Errors are communicated exclusively via exceptions, not error dictionaries. FastMCP serialises uncaught exceptions into MCP-level error responses automatically. The dominant exception type is `ValueError`, raised for invalid parameters, unrecognised column names, and file validation failures. File-not-found and permission errors propagate directly as their native Python exception types.
+There is no universal response envelope — tools do not wrap their output in a common status/error structure. Errors are communicated exclusively via exceptions, not error dictionaries. Under MCP v2, domain exceptions (`ValueError`, `FileNotFoundError`, `PermissionError`, `KeyError`) are wrapped via `_MCPToolWrapper` during route registration and translated into `ToolError` (`mcp.server.mcpserver.exceptions.ToolError`). This guarantees that model-visible diagnostic messages are preserved and surfaced directly in the MCP protocol response rather than being masked as generic execution failures.
 
 Tools return one of four shapes depending on their purpose:
 
 | Shape          | When used                                                                | Notes                                                                                                                                                                                                                                        |
 | -------------- | ------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Plain string   | The majority of mutating tools                                           | A plain string always signals success (e.g. "Cell B2 in 'Sheet1' set to 42.")                                                                                                                                                                |
-| Pydantic model | Read-only inspection tools such as workbook metadata and sheet summaries | Serialised to dicts by FastMCP; workbook metadata includes file path, sheet list with row/column bounds, active sheet, and named ranges                                                                                                      |
+| Pydantic model | Read-only inspection tools such as workbook metadata and sheet summaries | Serialised to dicts by MCPServer; workbook metadata includes file path, sheet list with row/column bounds, active sheet, and named ranges                                                                                                    |
 | Ad-hoc dict    | Data-access and computation tools                                        | `read_range` always includes a `truncated` boolean to signal row-cap enforcement; `goal_seek` always includes `converged` (bool) and `iterations` (int); `loan_amortization` includes `truncated` conditionally when the schedule is clipped |
 | List           | Enumeration tools such as chart and table listing                        | Returns plain lists of typed dicts                                                                                                                                                                                                           |
 
@@ -199,7 +208,12 @@ No in-memory caches, singleton registries, or mutable module-level state exist. 
 
 # Testing & Development
 
-When the environment variable `MCP_SERVER_DISABLE_TOOL_REGISTRATION=1` is set, the server substitutes a no-op stub for FastMCP. This permits the entire codebase to be imported and tested without registering real tools or starting a transport — enabling unit and integration tests to exercise business logic in isolation.
+The test suite exercises the server across multiple testing tiers without requiring networking overhead:
+
+- **MCP v2 In-Memory Client**: Tests use `mcp.Client(mcp, raise_exceptions=False)` from the MCP SDK to connect directly to the in-memory `MCPServer` instance. This validates tool discovery, input schemas, resource templates, prompt retrieval, execution results, and `ToolError` message preservation natively.
+- **ASGI Starlette Testing**: Verifies that `mcp.streamable_http_app(stateless_http=True)` instantiates a valid Starlette application.
+- **Transport Argparse Testing**: Validates CLI parameter parsing across `stdio`, `http`, and `streamable-http` modes.
+- **Tool Registration Toggle**: When the environment variable `MCP_SERVER_DISABLE_TOOL_REGISTRATION=1` is set, the server substitutes a no-op stub for `MCPServer`. This permits modules to be imported and unit-tested without registering tools or launching protocol transports.
 
 # References
 
@@ -210,6 +224,6 @@ When the environment variable `MCP_SERVER_DISABLE_TOOL_REGISTRATION=1` is set, t
 5. Python ast module documentation — https://docs.python.org/3/library/ast.html
 6. Pydantic v2 documentation — https://docs.pydantic.dev/latest/
 7. pandas read_excel with calamine engine — https://pandas.pydata.org/docs/reference/api/pandas.read_excel.html
-8. FastMCP pattern in MCP SDK — https://github.com/modelcontextprotocol/python-sdk/blob/main/README.md
+8. MCP Python SDK & MCPServer — https://github.com/modelcontextprotocol/python-sdk
 9. OWASP Code Injection — https://owasp.org/www-community/attacks/Code_Injection
 10. Python restricted execution model — https://docs.python.org/3/library/functions.html#exec

@@ -97,4 +97,9 @@ Excel MCP Server automates spreadsheet work by connecting AI assistants directly
 ## Cross-file Operations
 - Aggregate, filter, validate, and compare data across multiple files.
 
-**66 Tools | 2 Resources | 20 Prompts**
+## File Transfer & Remote Access
+- Upload spreadsheet files using Base64 encoding or HTTP/HTTPS URLs with automatic temporary session management.
+- Download modified workbooks as Base64.
+- Release temporary session files to free server storage.
+
+**69 Tools | 2 Resources | 20 Prompts**

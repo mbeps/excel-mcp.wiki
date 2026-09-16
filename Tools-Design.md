@@ -2065,10 +2065,86 @@ Contains status, message, and image_path.
 
 ---
 
+# 16. File Transfer
+
+Three tools providing file upload, download, and session management for remote MCP clients operating over HTTP.
+
+## upload_file
+
+Uploads a spreadsheet file for server-side processing from either Base64-encoded file bytes or a remote HTTP/HTTPS URL. Supports both single-file and batch uploads.
+
+**Parameters:**
+
+| Name         | Type                     | Required | Default         | Description                                                         |
+| ------------ | ------------------------ | -------- | --------------- | ------------------------------------------------------------------- |
+| file_content | string \| list\[string\] | yes      | —               | Base64-encoded file bytes OR HTTP/HTTPS URL pointing to the file    |
+| filename     | string \| list\[string\] | no       | "workbook.xlsx" | Filename hint used to determine file extension (e.g. "report.xlsx") |
+
+**Algorithm:**
+1. **Input resolution**: delegates to `resolve_to_local()` in `utils/file_resolver.py`.
+   - If input starts with `http://` or `https://`, fetches the file via `httpx.get()` (with a 30-second timeout) and writes to a temporary file.
+   - If input is Base64 (or a data URI), decodes the bytes and writes to a temporary file.
+   - If input is an existing local file path, validates the path directly.
+2. **Session registration**: registers the local path in `session_store`. Temporary files are marked for lifecycle tracking and scheduled for automatic deletion after 1 hour.
+3. **Batch handling**: when `file_content` is a list, processes each item sequentially and validates that list lengths match if `filename` is also provided as a list.
+
+**Tool Annotations:**
+`read_only_hint=False`, `destructive_hint=False`
+
+**Return structure:**
+- Single upload: mapping with `session_id`, `file_path`, and `message`.
+- Batch upload: mapping with `files` (list of item dicts), `count`, and `message`.
+
+---
+
+## download_file (read-only)
+
+Downloads a file from the server as Base64-encoded content. Typically used after mutating operations to retrieve the updated workbook on remote clients.
+
+**Parameters:**
+
+| Name      | Type   | Required | Default | Description                                               |
+| --------- | ------ | -------- | ------- | --------------------------------------------------------- |
+| file_path | string | yes      | —       | Server-side local path to the file to encode and download |
+
+**Algorithm:**
+1. Validates that the file exists and is an allowed spreadsheet format via `validate_file_path(must_exist=True)`.
+2. Reads the file in binary mode and encodes it to a Base64 ASCII string via `encode_file_to_base64()`.
+3. Measures file size via `os.path.getsize()`.
+
+**Tool Annotations:**
+`read_only_hint=True`
+
+**Return structure:**
+Mapping containing `file_content` (Base64 string), `filename` (basename of file), and `size_bytes` (integer).
+
+---
+
+## release_file
+
+Releases a temporary session file and deletes it from the server's temporary storage, freeing server disk space.
+
+**Parameters:**
+
+| Name       | Type   | Required | Default | Description                                         |
+| ---------- | ------ | -------- | ------- | --------------------------------------------------- |
+| session_id | string | yes      | —       | The session ID returned previously by `upload_file` |
+
+**Algorithm:**
+Calls `session_store.delete(session_id)`. If the session exists and represents a temporary file, the file is unlinked from the file system and purged from active session tracking.
+
+**Tool Annotations:**
+`read_only_hint=False`, `destructive_hint=True`
+
+**Return structure:**
+Mapping containing `success` (bool) and `message` (string confirmation).
+
+---
+
 # References
 
 1. Model Context Protocol specification — https://modelcontextprotocol.io/
-2. MCP Python SDK — https://github.com/modelcontextprotocol/python-sdk
+2. MCP Python SDK & MCPServer — https://github.com/modelcontextprotocol/python-sdk
 3. openpyxl documentation — https://openpyxl.readthedocs.io/
 4. pandas documentation — https://pandas.pydata.org/docs/
 5. python-calamine — https://pypi.org/project/python-calamine/
@@ -2085,3 +2161,4 @@ Contains status, message, and image_path.
 16. openpyxl conditional formatting — https://openpyxl.readthedocs.io/en/stable/formatting.html
 17. Excel SUBTOTAL function codes — https://support.microsoft.com/en-us/office/subtotal-function-7b027003-f060-4b71-9e04-889d4acdbac3
 18. OWASP Code Injection — https://owasp.org/www-community/attacks/Code_Injection
+19. HTTPX documentation — https://www.python-httpx.org/
